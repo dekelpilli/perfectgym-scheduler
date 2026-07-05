@@ -130,12 +130,11 @@
         {:keys [exit]
          :as   result} (shell/sh "schtasks" "/create"
                                  "/sc" "ONCE"
-                                 "/tr" (as-> (str/join " " ["bb" *file* "--book" config-file-path]) command
+                                 "/tr" (as-> (str/join " " ["cmd" "/c" "bb" *file* "--book" config-file-path]) command
                                              (str \" command \"))
                                  "/st" (.format schedule-datetime (DateTimeFormatter/ofPattern "HH:mm"))
                                  "/sd" (.format schedule-datetime (DateTimeFormatter/ofPattern "dd/MM/yyyy")) ;TODO add config override?
-                                 "/tn" task-name
-                                 "/ru" "SYSTEM")]
+                                 "/tn" task-name)]
     (if-not (zero? exit)
       (throw (ex-info "Failed to schedule task" {:class  class
                                                  :result result}))
