@@ -134,7 +134,8 @@
                                              (str \" command \"))
                                  "/st" (.format schedule-datetime (DateTimeFormatter/ofPattern "HH:mm"))
                                  "/sd" (.format schedule-datetime (DateTimeFormatter/ofPattern "dd/MM/yyyy")) ;TODO add config override?
-                                 "/tn" task-name)]
+                                 "/tn" task-name
+                                 "/ru" "SYSTEM")]
     (if-not (zero? exit)
       (throw (ex-info "Failed to schedule task" {:class  class
                                                  :result result}))
@@ -230,7 +231,7 @@
                          ::ready (do (do-book-class! config auth-headers class-id club-id)
                                      (println "Class booked successfully"))
                          ::too-soon (do (println "Class not ready to be booked; waiting...")
-                                        (Thread/sleep ^long (* 1000 (next sleep-times)))
+                                        (Thread/sleep ^long (* 1000 (first sleep-times)))
                                         true)
                          ::actioned (println "Booking has already been requested; no action required")
                          (::full ::unavailable) (println "Class could not be booked as it is" (name class-status))))
