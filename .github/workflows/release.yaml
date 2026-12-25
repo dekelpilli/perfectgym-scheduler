@@ -1,0 +1,60 @@
+name: publish-exe
+on:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-exe
+
+jobs:
+  build-exe:
+    name: build-exe
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: go test ./internal/...
+      - run: go run github.com/wailsapp/wails/v2/cmd/wails@v2.17.4 build -platform windows/amd64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: perfectgym-scheduler
+          path: build/bin/perfectgym-scheduler.exe
+          if-no-files-found: error
+
+  publish-release:
+    name: publish-release
+    needs: build-exe
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: perfectgym-scheduler
+      - id: date
+        run: echo "date=$(date '+%Y-%m-%dT%H:%M:%S')" >> "$GITHUB_OUTPUT"
+        env:
+          TZ: Australia/Melbourne
+      - run: gh release delete latest --cleanup-tag --yes || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: softprops/action-gh-release@v3
+        with:
+          name: ${{ steps.date.outputs.date }}
+          tag_name: latest
+          target_commitish: ${{ github.sha }}
+          files: perfectgym-scheduler.exe
+          fail_on_unmatched_files: true
