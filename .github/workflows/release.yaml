@@ -16,6 +16,7 @@ jobs:
   build-app:
     name: build-app (${{ matrix.platform }})
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest

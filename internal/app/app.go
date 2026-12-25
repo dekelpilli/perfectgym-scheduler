@@ -16,7 +16,6 @@ import (
 
 	"perfectgym-scheduler/internal/awake"
 	"perfectgym-scheduler/internal/booking"
-	"perfectgym-scheduler/internal/notify"
 	"perfectgym-scheduler/internal/perfectgym"
 	"perfectgym-scheduler/internal/scheduler"
 	"perfectgym-scheduler/internal/store"
@@ -497,7 +496,7 @@ func (a *App) CancelBooking(id string) error {
 
 // RunBooking carries out a scheduled booking in the background, then removes
 // its task. It does nothing if started well before booking opens.
-func RunBooking(s *store.Store, sched scheduler.Scheduler, id string) error {
+func RunBooking(s *store.Store, sched scheduler.Scheduler, notify func(title, body string) error, id string) error {
 	b, err := s.Booking(id)
 	if errors.Is(err, fs.ErrNotExist) {
 		return sched.Remove(id)
@@ -547,5 +546,8 @@ func RunBooking(s *store.Store, sched scheduler.Scheduler, id string) error {
 		title = "Class not booked"
 	}
 	body := fmt.Sprintf("%s, %s. %s", b.ClassName, b.Start.Local().Format("Mon 2 Jan 15:04"), b.Outcome)
-	return errors.Join(err, notify.Show(title, body), sched.Remove(id))
+	if notifyErr := notify(title, body); notifyErr != nil {
+		log(fmt.Sprintf("Could not show a notification: %v.", notifyErr))
+	}
+	return errors.Join(err, sched.Remove(id))
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 
 	"perfectgym-scheduler/internal/app"
+	"perfectgym-scheduler/internal/notify"
 	"perfectgym-scheduler/internal/scheduler"
 	"perfectgym-scheduler/internal/store"
 )
@@ -30,7 +31,7 @@ func main() {
 		log.Fatal(err)
 	}
 	if *bookingID != "" {
-		if err := app.RunBooking(s, sched, *bookingID); err != nil {
+		if err := app.RunBooking(s, sched, notify.Show, *bookingID); err != nil {
 			log.Fatal(err)
 		}
 		return

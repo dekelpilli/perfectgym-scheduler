@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,6 +31,9 @@ func (f *fakeScheduler) Remove(id string) error {
 	delete(f.tasks, id)
 	return nil
 }
+
+// noNotifications behaves like a desktop without a notification service.
+func noNotifications(string, string) error { return errors.New("no notification service") }
 
 type gym struct {
 	status, reason string
@@ -104,14 +108,14 @@ func TestScheduleThenRunInBackground(t *testing.T) {
 	}
 
 	g.status, g.reason = "Bookable", ""
-	if err := RunBooking(s, sched, id); err != nil || g.booked != 0 || len(sched.tasks) != 1 {
+	if err := RunBooking(s, sched, noNotifications, id); err != nil || g.booked != 0 || len(sched.tasks) != 1 {
 		t.Fatalf("running early: %v, %d requests, tasks = %v", err, g.booked, sched.tasks)
 	}
 	if err := a.SetWindowHours(73); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := RunBooking(s, sched, id); err != nil {
+		if err := RunBooking(s, sched, noNotifications, id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -159,7 +163,7 @@ func TestRunContinuesAfterInterruption(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.status, g.reason = "Bookable", ""
-	if err := RunBooking(s, sched, b.ID); err != nil {
+	if err := RunBooking(s, sched, noNotifications, b.ID); err != nil {
 		t.Fatal(err)
 	}
 	if b, err := s.Booking(b.ID); err != nil || b.State != store.StateBooked || g.booked != 1 {
