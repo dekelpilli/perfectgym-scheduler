@@ -18,15 +18,19 @@ import (
 var assets embed.FS
 
 func main() {
-	bookingID := flag.String("book", "", "run the scheduled booking with this id, without opening a window")
+	bookingID := flag.String(scheduler.BookFlag, "", "run the scheduled booking with this id, without opening a window")
 	flag.Parse()
 
 	s, err := store.Default()
 	if err != nil {
 		log.Fatal(err)
 	}
+	sched, err := scheduler.New()
+	if err != nil {
+		log.Fatal(err)
+	}
 	if *bookingID != "" {
-		if err := app.RunBooking(s, *bookingID); err != nil {
+		if err := app.RunBooking(s, sched, *bookingID); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -40,7 +44,7 @@ func main() {
 		MinHeight:        480,
 		BackgroundColour: options.NewRGB(255, 255, 255),
 		AssetServer:      &assetserver.Options{Assets: assets},
-		Bind:             []any{app.New(s, scheduler.New())},
+		Bind:             []any{app.New(s, sched)},
 	})
 	if err != nil {
 		log.Fatal(err)

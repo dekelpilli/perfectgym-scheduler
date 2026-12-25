@@ -17,10 +17,15 @@ import (
 
 const DefaultWindowHours = 46
 
+// Account identifies a login at a gym.
+type Account struct {
+	URL   string `json:"url"`
+	Login string `json:"login"`
+}
+
 type Settings struct {
-	URL         string `json:"url"`
-	Login       string `json:"login"`
-	WindowHours int    `json:"windowHours"`
+	Account
+	WindowHours int `json:"windowHours"`
 	// LastClubID is the last club viewed at this gym, or 0.
 	LastClubID int `json:"lastClubId"`
 }
@@ -43,9 +48,8 @@ type LogEntry struct {
 
 // Booking is a request to book a class once its booking window opens.
 type Booking struct {
+	Account
 	ID           string     `json:"id"`
-	URL          string     `json:"url"`
-	Login        string     `json:"login"`
 	ClubID       int        `json:"clubId"`
 	ClubName     string     `json:"clubName"`
 	ClassID      int        `json:"classId"`
@@ -86,7 +90,7 @@ func New(dir string) (*Store, error) {
 func (s *Store) settingsPath() string { return filepath.Join(s.dir, "settings.json") }
 
 func (s *Store) Settings() (Settings, error) {
-	settings := Settings{WindowHours: DefaultWindowHours}
+	var settings Settings
 	err := readJSON(s.settingsPath(), &settings)
 	if errors.Is(err, fs.ErrNotExist) {
 		err = nil
@@ -178,7 +182,8 @@ func writeJSON(path string, value any) error {
 	}
 	defer os.Remove(tmp.Name())
 	_, err = tmp.Write(content)
-	if err = errors.Join(err, tmp.Close()); err != nil {
+	// Syncing before the rename stops a power cut from leaving an empty file.
+	if err = errors.Join(err, tmp.Sync(), tmp.Close()); err != nil {
 		return err
 	}
 	// Windows refuses to replace a file while another process has it open.

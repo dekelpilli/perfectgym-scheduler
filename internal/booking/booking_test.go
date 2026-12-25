@@ -27,14 +27,24 @@ func TestDecide(t *testing.T) {
 		{tooSoon, ActionSchedule, ""},
 		{class("Unavailable", "Membership expired"), ActionNone, "Membership expired"},
 		{class("Unavailable", ""), ActionNone, "Unavailable"},
-		{class("Booked", ""), ActionNone, "Booked"},
-		{class("Awaiting", ""), ActionNone, "On waitlist"},
+		{class("Booked", ""), ActionBooked, ""},
+		{class("Awaiting", ""), ActionWaitlisted, ""},
 		{class("FullBooked", ""), ActionNone, "Full"},
 		{class("SomethingNew", ""), ActionNone, "Unavailable"},
 	} {
-		action, reason := Decide(tc.class)
+		action, reason := Decide(tc.class, false)
 		if action != tc.action || reason != tc.reason {
 			t.Errorf("Decide(%s, %s) = %s, %q", tc.class.Status, tc.class.StatusReason, action, reason)
+		}
+	}
+}
+
+func TestDecideOnceStarted(t *testing.T) {
+	for status, want := range map[string]Action{
+		"Bookable": ActionStarted, "FullBooked": ActionStarted, "Booked": ActionBooked, "Awaiting": ActionWaitlisted,
+	} {
+		if action, _ := Decide(class(status, ""), true); action != want {
+			t.Errorf("Decide(%s) = %s, want %s", status, action, want)
 		}
 	}
 }
@@ -51,10 +61,38 @@ func TestOpensAtUsesWallClockAcrossDaylightSaving(t *testing.T) {
 	}
 }
 
-type fakeClock struct{ now time.Time }
+type fakeClock struct {
+	now time.Time
+	// asleep is added to the next Sleep, as if the computer slept.
+	asleep time.Duration
+}
 
-func (c *fakeClock) Now() time.Time        { return c.now }
-func (c *fakeClock) Sleep(d time.Duration) { c.now = c.now.Add(d) }
+func (c *fakeClock) Now() time.Time { return c.now }
+func (c *fakeClock) Sleep(d time.Duration) {
+	c.now = c.now.Add(d + c.asleep)
+	c.asleep = 0
+}
+
+func TestRunBooksAfterComputerSleeps(t *testing.T) {
+	opens := time.Date(2026, 3, 14, 8, 0, 0, 0, time.UTC)
+	clock := &fakeClock{now: opens.Add(-LeadTime), asleep: 3 * time.Hour}
+	api := &fakeAPI{clock: clock, class: func(now time.Time) (perfectgym.Class, error) {
+		if now.Before(opens) {
+			return tooSoon, nil
+		}
+		return class("Bookable", ""), nil
+	}}
+	b := store.Booking{OpensAt: opens, Start: opens.Add(46 * time.Hour)}
+	if state, outcome := Run(context.Background(), api, clock, b, func(string) {}); state != store.StateBooked {
+		t.Errorf("got %s (%s)", state, outcome)
+	}
+
+	clock = &fakeClock{now: opens.Add(-LeadTime), asleep: 47 * time.Hour}
+	api = &fakeAPI{clock: clock, class: api.class}
+	if state, _ := Run(context.Background(), api, clock, b, func(string) {}); state != store.StateFailed || len(api.bookedAt) != 0 {
+		t.Errorf("got %s with %d requests after the class started", state, len(api.bookedAt))
+	}
+}
 
 type fakeAPI struct {
 	clock    *fakeClock

@@ -6,24 +6,27 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/zalando/go-keyring"
 
+	"perfectgym-scheduler/internal/perfectgym"
 	"perfectgym-scheduler/internal/scheduler"
 	"perfectgym-scheduler/internal/store"
 )
 
 type fakeScheduler struct{ tasks map[string]scheduler.Task }
 
-func (f *fakeScheduler) Active() bool { return true }
+func (f *fakeScheduler) Requirement() string { return "Stay on." }
 func (f *fakeScheduler) Schedule(t scheduler.Task) error {
 	f.tasks[t.BookingID] = t
 	return nil
 }
-func (f *fakeScheduler) Cancel(id string) error {
+func (f *fakeScheduler) Remove(id string) error {
 	delete(f.tasks, id)
 	return nil
 }
@@ -46,7 +49,7 @@ func (g *gym) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(r.URL.Path, "/DailyClasses"):
 		class := map[string]any{
 			"Id": 7, "Name": "Body Pump", "Status": g.status, "StatusReason": g.reason,
-			"StartTime": g.start.Format("2006-01-02T15:04:05"), "Duration": "PT45M",
+			"StartTime": g.start.Format(perfectgym.TimeLayout), "Duration": "PT45M",
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"CalendarData": []any{map[string]any{"Classes": []any{class}}}})
 	case strings.HasSuffix(r.URL.Path, "/BookClass"):
@@ -101,10 +104,19 @@ func TestScheduleThenRunInBackground(t *testing.T) {
 	}
 
 	g.status, g.reason = "Bookable", ""
+	if err := RunBooking(s, sched, id); err != nil || g.booked != 0 || len(sched.tasks) != 1 {
+		t.Fatalf("running early: %v, %d requests, tasks = %v", err, g.booked, sched.tasks)
+	}
+	if err := a.SetWindowHours(73); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
-		if err := RunBooking(s, id); err != nil {
+		if err := RunBooking(s, sched, id); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if len(sched.tasks) != 0 {
+		t.Errorf("tasks left behind: %v", sched.tasks)
 	}
 	bookings, err := a.Bookings()
 	if err != nil || bookings[0].State != "booked" || len(bookings[0].Log) == 0 || g.booked != 1 {
@@ -132,6 +144,79 @@ func TestSignOutCancelsPending(t *testing.T) {
 	}
 }
 
+func TestRunContinuesAfterInterruption(t *testing.T) {
+	a, g, sched, s, date := setup(t)
+	if err := a.SetWindowHours(73); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Schedule(1, "Carnegie", date, 7, true); err != nil {
+		t.Fatal(err)
+	}
+	bookings, _ := s.Bookings()
+	b := bookings[0]
+	b.State = store.StateRunning
+	if err := s.SaveBooking(b); err != nil {
+		t.Fatal(err)
+	}
+	g.status, g.reason = "Bookable", ""
+	if err := RunBooking(s, sched, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := s.Booking(b.ID); err != nil || b.State != store.StateBooked || g.booked != 1 {
+		t.Errorf("booking = %+v, %v after %d requests", b, err, g.booked)
+	}
+}
+
+func TestResumeReschedulesWithoutConnection(t *testing.T) {
+	a, _, sched, s, date := setup(t)
+	if err := a.Schedule(1, "Carnegie", date, 7, true); err != nil {
+		t.Fatal(err)
+	}
+	settings, _ := s.Settings()
+	settings.URL = "http://127.0.0.1:1"
+	if err := s.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	if err := keyring.Set(keyringService, passwordKey(settings.Account), "secret"); err != nil {
+		t.Fatal(err)
+	}
+	clear(sched.tasks)
+	if session, err := New(s, sched).Resume(); err != nil || session.SignedIn || session.Problem == "" {
+		t.Errorf("resumed offline: %+v, %v", session, err)
+	}
+	if len(sched.tasks) != 1 {
+		t.Errorf("tasks = %v", sched.tasks)
+	}
+}
+
+func TestUnreadableBookingDoesNotBlockOthers(t *testing.T) {
+	keyring.MockInit()
+	g := &gym{status: "Unavailable", reason: "Too soon to book", start: time.Now().Add(72 * time.Hour).Truncate(time.Second)}
+	server := httptest.NewServer(g)
+	defer server.Close()
+	dir := t.TempDir()
+	s, err := store.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bookings", store.NewID()+".json"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := New(s, &fakeScheduler{tasks: map[string]scheduler.Task{}})
+	if _, err := a.SignIn(server.URL, "me", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Schedule(1, "Carnegie", g.start.Format(time.DateOnly), 7, true); err != nil {
+		t.Error(err)
+	}
+	if bookings, err := a.Bookings(); err != nil || len(bookings) != 1 {
+		t.Errorf("bookings = %+v, %v", bookings, err)
+	}
+	if err := a.SignOut(); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestBookDoesNotJoinWaitlistUnasked(t *testing.T) {
 	a, g, _, _, date := setup(t)
 	g.status, g.reason = "Awaitable", ""
@@ -147,7 +232,7 @@ func TestStartedAndMissedClasses(t *testing.T) {
 	a, g, _, s, _ := setup(t)
 	g.status, g.reason, g.start = "Bookable", "", time.Now().Add(-time.Minute)
 	classes, err := a.Classes(1, g.start.Format(time.DateOnly))
-	if err != nil || classes[0].Action != "none" || classes[0].Reason != "Started" {
+	if err != nil || classes[0].Action != "started" {
 		t.Errorf("classes = %+v, %v", classes, err)
 	}
 	if err := s.SaveBooking(store.Booking{ID: store.NewID(), State: store.StatePending, Start: g.start}); err != nil {

@@ -6,8 +6,10 @@ const format = (options: Intl.DateTimeFormatOptions) => {
 export const time = format({ hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
 export const weekday = format({ weekday: "short" })
 export const longDay = format({ weekday: "long", day: "numeric", month: "long" })
-export const shortDay = format({ weekday: "short", day: "numeric", month: "short" })
+const shortDay = format({ weekday: "short", day: "numeric", month: "short" })
 export const month = format({ month: "short" })
+
+export const moment = (iso: string) => `${shortDay(new Date(iso))}, ${time(new Date(iso))}`
 
 /** The local calendar date as YYYY-MM-DD. */
 export function isoDate(date: Date): string {
@@ -16,8 +18,7 @@ export function isoDate(date: Date): string {
 }
 
 export function parseDay(iso: string): Date {
-  const [year, monthNumber, day] = iso.split("-").map(Number)
-  return new Date(year, monthNumber - 1, day)
+  return new Date(`${iso}T00:00`)
 }
 
 export function addDays(date: Date, days: number): Date {

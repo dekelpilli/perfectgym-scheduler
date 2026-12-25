@@ -1,4 +1,4 @@
-type Child = Node | string | false | null | undefined
+type Child = Node | string | false
 
 type Props<K extends keyof HTMLElementTagNameMap> = Partial<HTMLElementTagNameMap[K]> & {
   aria?: Record<string, string>
@@ -15,7 +15,7 @@ export function h<K extends keyof HTMLElementTagNameMap>(
   for (const [name, value] of Object.entries(aria ?? {})) {
     element.setAttribute(`aria-${name}`, value)
   }
-  element.append(...children.filter((c): c is Node | string => !!c || c === ""))
+  element.append(...children.filter((c) => c !== false))
   return element
 }
 
@@ -46,12 +46,19 @@ export async function busy(button: HTMLButtonElement, action: () => Promise<void
   }
 }
 
+/** Opens a dialog which is removed once closed. */
+export function openDialog(...children: Child[]): HTMLDialogElement {
+  const dialog = h("dialog", {}, ...children)
+  dialog.addEventListener("close", () => dialog.remove())
+  document.body.append(dialog)
+  dialog.showModal()
+  return dialog
+}
+
 /** Shows a dialog and resolves to true if the user confirms. */
 export function confirm(title: string, action: string, cancel: string, ...body: Child[]): Promise<boolean> {
   return new Promise((resolve) => {
-    const dialog = h(
-      "dialog",
-      {},
+    const dialog = openDialog(
       h("h2", {}, title),
       ...body,
       h(
@@ -61,11 +68,6 @@ export function confirm(title: string, action: string, cancel: string, ...body: 
         h("button", { className: "primary", onclick: () => dialog.close("yes") }, action),
       ),
     )
-    dialog.onclose = () => {
-      dialog.remove()
-      resolve(dialog.returnValue === "yes")
-    }
-    document.body.append(dialog)
-    dialog.showModal()
+    dialog.onclose = () => resolve(dialog.returnValue === "yes")
   })
 }

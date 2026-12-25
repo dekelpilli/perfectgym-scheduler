@@ -83,7 +83,7 @@ export namespace app {
 	    login: string;
 	    windowHours: number;
 	    lastClubId: number;
-	    schedulingActive: boolean;
+	    requirement: string;
 	    problem: string;
 	
 	    static createFrom(source: any = {}) {
@@ -97,7 +97,7 @@ export namespace app {
 	        this.login = source["login"];
 	        this.windowHours = source["windowHours"];
 	        this.lastClubId = source["lastClubId"];
-	        this.schedulingActive = source["schedulingActive"];
+	        this.requirement = source["requirement"];
 	        this.problem = source["problem"];
 	    }
 	}

@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zalando/go-keyring"
@@ -30,27 +32,29 @@ const (
 var errSignedOut = errors.New("sign in first")
 
 type App struct {
-	ctx       context.Context
 	store     *store.Store
 	scheduler scheduler.Scheduler
 
-	mu     sync.Mutex
-	client *perfectgym.Client
+	client atomic.Pointer[perfectgym.Client]
+
+	// mu serialises changes to settings and bookings.
+	mu sync.Mutex
 }
 
 func New(s *store.Store, sched scheduler.Scheduler) *App {
-	return &App{ctx: context.Background(), store: s, scheduler: sched}
+	return &App{store: s, scheduler: sched}
 }
 
 // Session describes the signed-in account and the app's settings.
 type Session struct {
-	SignedIn         bool   `json:"signedIn"`
-	URL              string `json:"url"`
-	Login            string `json:"login"`
-	WindowHours      int    `json:"windowHours"`
-	LastClubID       int    `json:"lastClubId"`
-	SchedulingActive bool   `json:"schedulingActive"`
-	Problem          string `json:"problem"`
+	SignedIn    bool   `json:"signedIn"`
+	URL         string `json:"url"`
+	Login       string `json:"login"`
+	WindowHours int    `json:"windowHours"`
+	LastClubID  int    `json:"lastClubId"`
+	// Requirement is what the computer needs for scheduled bookings to run.
+	Requirement string `json:"requirement"`
+	Problem     string `json:"problem"`
 }
 
 type Club struct {
@@ -92,15 +96,15 @@ type Booking struct {
 	Log          []LogEntry `json:"log"`
 }
 
-func passwordKey(url, login string) string { return login + " @ " + url }
+func passwordKey(account store.Account) string { return account.Login + " @ " + account.URL }
 
 func (a *App) session(settings store.Settings) Session {
 	return Session{
-		URL:              settings.URL,
-		Login:            settings.Login,
-		WindowHours:      settings.WindowHours,
-		LastClubID:       settings.LastClubID,
-		SchedulingActive: a.scheduler.Active(),
+		URL:         settings.URL,
+		Login:       settings.Login,
+		WindowHours: settings.WindowHours,
+		LastClubID:  settings.LastClubID,
+		Requirement: a.scheduler.Requirement(),
 	}
 }
 
@@ -111,10 +115,15 @@ func (a *App) Resume() (Session, error) {
 		return Session{}, err
 	}
 	session := a.session(settings)
+	// This comes first so that tasks follow a moved executable even if signing
+	// in fails.
+	if err := a.reschedulePending(settings); err != nil {
+		session.Problem = err.Error()
+	}
 	if settings.Login == "" {
 		return session, nil
 	}
-	password, err := keyring.Get(keyringService, passwordKey(settings.URL, settings.Login))
+	password, err := keyring.Get(keyringService, passwordKey(settings.Account))
 	if errors.Is(err, keyring.ErrNotFound) {
 		return session, nil
 	}
@@ -122,14 +131,11 @@ func (a *App) Resume() (Session, error) {
 		return session, err
 	}
 	client := perfectgym.NewClient(settings.URL, settings.Login, password)
-	if err := client.Login(a.ctx); err != nil {
+	if err := client.Login(context.Background()); err != nil {
 		session.Problem = err.Error()
 		return session, nil
 	}
-	a.setClient(client)
-	if err := a.reschedulePending(settings.WindowHours); err != nil {
-		session.Problem = err.Error()
-	}
+	a.client.Store(client)
 	session.SignedIn = true
 	return session, nil
 }
@@ -142,23 +148,24 @@ func (a *App) SignIn(url, login, password string) (Session, error) {
 	if login == "" || password == "" {
 		return Session{}, errors.New("enter your login and password")
 	}
+	account := store.Account{URL: url, Login: login}
 	client := perfectgym.NewClient(url, login, password)
-	if err := client.Login(a.ctx); err != nil {
+	if err := client.Login(context.Background()); err != nil {
 		return Session{}, err
 	}
-	if err := keyring.Set(keyringService, passwordKey(url, login), password); err != nil {
+	if err := keyring.Set(keyringService, passwordKey(account), password); err != nil {
 		return Session{}, fmt.Errorf("could not save your password: %w", err)
 	}
 	settings, err := a.updateSettings(func(s *store.Settings) {
 		if s.URL != url {
 			s.LastClubID = 0
 		}
-		s.URL, s.Login = url, login
+		s.Account = account
 	})
 	if err != nil {
 		return Session{}, err
 	}
-	a.setClient(client)
+	a.client.Store(client)
 	session := a.session(settings)
 	session.SignedIn = true
 	return session, nil
@@ -170,22 +177,20 @@ func (a *App) SignOut() error {
 	if err != nil {
 		return err
 	}
-	bookings, err := a.store.Bookings()
-	if err != nil {
-		return err
-	}
+	// An unreadable booking file shouldn't prevent signing out.
+	bookings, _ := a.bookings()
 	for _, b := range bookings {
-		if b.State == store.StatePending && b.URL == settings.URL && b.Login == settings.Login {
+		if b.State == store.StatePending && b.Account == settings.Account {
 			if err := a.CancelBooking(b.ID); err != nil {
 				return err
 			}
 		}
 	}
-	err = keyring.Delete(keyringService, passwordKey(settings.URL, settings.Login))
+	err = keyring.Delete(keyringService, passwordKey(settings.Account))
 	if err != nil && !errors.Is(err, keyring.ErrNotFound) {
 		return err
 	}
-	a.setClient(nil)
+	a.client.Store(nil)
 	_, err = a.updateSettings(func(s *store.Settings) { s.Login = "" })
 	return err
 }
@@ -213,25 +218,19 @@ func (a *App) SetWindowHours(hours int) error {
 	if hours < 1 || hours > maxWindowHours {
 		return fmt.Errorf("enter a number of hours between 1 and %d", maxWindowHours)
 	}
-	if _, err := a.updateSettings(func(s *store.Settings) { s.WindowHours = hours }); err != nil {
+	settings, err := a.updateSettings(func(s *store.Settings) { s.WindowHours = hours })
+	if err != nil {
 		return err
 	}
-	return a.reschedulePending(hours)
-}
-
-func (a *App) setClient(client *perfectgym.Client) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.client = client
+	return a.reschedulePending(settings)
 }
 
 func (a *App) currentClient() (*perfectgym.Client, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.client == nil {
+	client := a.client.Load()
+	if client == nil {
 		return nil, errSignedOut
 	}
-	return a.client, nil
+	return client, nil
 }
 
 // Clubs returns the gym's clubs in alphabetical order.
@@ -240,7 +239,7 @@ func (a *App) Clubs() ([]Club, error) {
 	if err != nil {
 		return nil, err
 	}
-	clubs, err := client.Clubs(a.ctx)
+	clubs, err := client.Clubs(context.Background())
 	if err != nil {
 		return nil, err
 	}
@@ -260,15 +259,15 @@ func (a *App) Classes(clubID int, date string) ([]TimetableClass, error) {
 	if err != nil {
 		return nil, err
 	}
-	classes, err := client.Classes(a.ctx, clubID, date)
+	classes, err := client.Classes(context.Background(), clubID, date)
 	if err != nil {
 		return nil, err
 	}
 	// An unreadable booking file shouldn't hide the timetable.
-	bookings, _ := a.store.Bookings()
+	bookings, _ := a.bookings()
 	pending := map[int]string{}
 	for _, b := range bookings {
-		if isActive(b) && b.URL == settings.URL && b.Login == settings.Login {
+		if isActive(b) && b.Account == settings.Account {
 			pending[b.ClassID] = b.ID
 		}
 	}
@@ -278,10 +277,7 @@ func (a *App) Classes(clubID int, date string) ([]TimetableClass, error) {
 		if err != nil {
 			return nil, err
 		}
-		action, reason := booking.Decide(c)
-		if action != booking.ActionNone && !start.After(time.Now()) {
-			action, reason = booking.ActionNone, "Started"
-		}
+		action, reason := booking.Decide(c, !start.After(time.Now()))
 		view := TimetableClass{
 			ID: c.ID, Name: c.Name, Trainer: c.Trainer,
 			Start:   start.Format(time.RFC3339),
@@ -305,12 +301,20 @@ func (a *App) Book(clubID int, date string, classID int, waitlist bool) (string,
 	if err != nil {
 		return "", err
 	}
-	class, err := client.Class(a.ctx, clubID, date, classID)
+	class, err := client.Class(context.Background(), clubID, date, classID)
 	if err != nil {
 		return "", err
 	}
-	action, reason := booking.Decide(class)
+	start, err := class.Start(time.Local)
+	if err != nil {
+		return "", err
+	}
+	action, reason := booking.Decide(class, !start.After(time.Now()))
 	switch {
+	case action == booking.ActionBooked || action == booking.ActionWaitlisted:
+		return "", errors.New("you already have a place or are on the waitlist")
+	case action == booking.ActionStarted:
+		return "", errors.New("this class has already started")
 	case action == booking.ActionJoinWaitlist && !waitlist:
 		return "", errors.New("the last place has just gone, but you can still join the waitlist")
 	case action == booking.ActionSchedule:
@@ -318,7 +322,7 @@ func (a *App) Book(clubID int, date string, classID int, waitlist bool) (string,
 	case action == booking.ActionNone:
 		return "", fmt.Errorf("this class can't be booked: %s", reason)
 	}
-	if err := client.Book(a.ctx, clubID, classID); err != nil {
+	if err := client.Book(context.Background(), clubID, classID); err != nil {
 		return "", err
 	}
 	if action == booking.ActionJoinWaitlist {
@@ -333,16 +337,16 @@ func (a *App) Schedule(clubID int, clubName, date string, classID int, joinWaitl
 	if err != nil {
 		return err
 	}
-	class, err := client.Class(a.ctx, clubID, date, classID)
+	class, err := client.Class(context.Background(), clubID, date, classID)
 	if err != nil {
 		return err
-	}
-	if action, _ := booking.Decide(class); action != booking.ActionSchedule {
-		return errors.New("this class no longer needs scheduling; refresh the list to see what has changed")
 	}
 	start, err := class.Start(time.Local)
 	if err != nil {
 		return err
+	}
+	if action, _ := booking.Decide(class, !start.After(time.Now())); action != booking.ActionSchedule {
+		return errors.New("this class no longer needs scheduling; refresh the list to see what has changed")
 	}
 
 	a.mu.Lock()
@@ -351,17 +355,15 @@ func (a *App) Schedule(clubID int, clubName, date string, classID int, joinWaitl
 	if err != nil {
 		return err
 	}
-	bookings, err := a.store.Bookings()
-	if err != nil {
-		return err
-	}
+	// An unreadable booking file shouldn't prevent scheduling others.
+	bookings, _ := a.bookings()
 	for _, b := range bookings {
-		if isActive(b) && b.ClassID == classID && b.URL == settings.URL && b.Login == settings.Login {
+		if isActive(b) && b.ClassID == classID && b.Account == settings.Account {
 			return errors.New("this class is already scheduled")
 		}
 	}
 	b := store.Booking{
-		ID: store.NewID(), URL: settings.URL, Login: settings.Login,
+		Account: settings.Account, ID: store.NewID(),
 		ClubID: clubID, ClubName: clubName,
 		ClassID: classID, ClassName: class.Name, Trainer: class.Trainer,
 		Start: start, OpensAt: booking.OpensAt(start, settings.WindowHours),
@@ -387,17 +389,29 @@ func taskFor(b store.Booking) scheduler.Task {
 
 // reschedulePending recreates pending tasks, so that they follow the current
 // booking window and location of the executable.
-func (a *App) reschedulePending(windowHours int) error {
+func (a *App) reschedulePending(settings store.Settings) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	bookings, err := a.store.Bookings()
+	bookings, err := a.bookings()
 	errs := []error{err}
 	for _, b := range bookings {
-		if b.State != store.StatePending || !b.Start.After(time.Now()) {
+		if b.State != store.StatePending {
 			continue
 		}
-		b.OpensAt = booking.OpensAt(b.Start.Local(), windowHours)
-		errs = append(errs, a.store.SaveBooking(b), a.scheduler.Schedule(taskFor(b)))
+		// Creating the earlier tasks takes long enough for this one to have started.
+		b, err := a.store.Booking(b.ID)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if settle(b).State != store.StatePending {
+			continue
+		}
+		if b.Account == settings.Account {
+			b.OpensAt = booking.OpensAt(b.Start.Local(), settings.WindowHours)
+			errs = append(errs, a.store.SaveBooking(b))
+		}
+		errs = append(errs, a.scheduler.Schedule(taskFor(b)))
 	}
 	return errors.Join(errs...)
 }
@@ -405,8 +419,9 @@ func (a *App) reschedulePending(windowHours int) error {
 // Bookings returns scheduled bookings: upcoming soonest first, then past ones
 // most recent first.
 func (a *App) Bookings() ([]Booking, error) {
-	bookings, err := a.store.Bookings()
-	if err != nil {
+	bookings, err := a.bookings()
+	// Resume reports unreadable booking files, which shouldn't hide the others.
+	if err != nil && len(bookings) == 0 {
 		return nil, err
 	}
 	slices.SortFunc(bookings, func(x, y store.Booking) int {
@@ -428,16 +443,6 @@ func (a *App) Bookings() ([]Booking, error) {
 			JoinWaitlist: b.JoinWaitlist, State: string(b.State), Outcome: b.Outcome,
 			Log: []LogEntry{},
 		}
-		if !isActive(b) {
-			switch b.State {
-			case store.StatePending:
-				view.State = string(store.StateFailed)
-				view.Outcome = "Missed: the computer was off or signed out when booking opened."
-			case store.StateRunning:
-				view.State = string(store.StateFailed)
-				view.Outcome = "Interrupted before it finished. Check the class to see if you're booked."
-			}
-		}
 		for _, entry := range b.Log {
 			view.Log = append(view.Log, LogEntry{Time: entry.Time.Format(time.RFC3339), Message: entry.Message})
 		}
@@ -446,14 +451,30 @@ func (a *App) Bookings() ([]Booking, error) {
 	return out, nil
 }
 
-func isActive(b store.Booking) bool {
-	switch b.State {
-	case store.StatePending:
-		return b.Start.After(time.Now())
-	case store.StateRunning:
-		return time.Since(b.UpdatedAt) < staleAfter
+// bookings reads all bookings, marking those which can no longer finish.
+func (a *App) bookings() ([]store.Booking, error) {
+	bookings, err := a.store.Bookings()
+	for i := range bookings {
+		bookings[i] = settle(bookings[i])
 	}
-	return false
+	return bookings, err
+}
+
+// settle marks a booking as failed if its task never ran or never finished.
+func settle(b store.Booking) store.Booking {
+	switch {
+	case b.State == store.StatePending && !b.Start.After(time.Now()):
+		b.State = store.StateFailed
+		b.Outcome = "Missed: the computer was off, asleep or signed out when booking opened."
+	case b.State == store.StateRunning && time.Since(b.UpdatedAt) >= staleAfter:
+		b.State = store.StateFailed
+		b.Outcome = "Interrupted before it finished. Check the class to see if you're booked."
+	}
+	return b
+}
+
+func isActive(b store.Booking) bool {
+	return b.State == store.StatePending || b.State == store.StateRunning
 }
 
 func (a *App) CancelBooking(id string) error {
@@ -463,23 +484,32 @@ func (a *App) CancelBooking(id string) error {
 	if err != nil {
 		return err
 	}
-	if b.State != store.StatePending {
+	if settle(b).State != store.StatePending {
 		return errors.New("this booking has already started, so it can't be cancelled")
 	}
-	if err := a.scheduler.Cancel(id); err != nil {
+	// Saving first means that the task does nothing if it starts meanwhile.
+	b.State, b.Outcome = store.StateCancelled, "Cancelled."
+	if err := a.store.SaveBooking(b); err != nil {
 		return err
 	}
-	b.State, b.Outcome = store.StateCancelled, "Cancelled."
-	return a.store.SaveBooking(b)
+	return a.scheduler.Remove(id)
 }
 
-// RunBooking carries out a scheduled booking in the background.
-func RunBooking(s *store.Store, id string) error {
+// RunBooking carries out a scheduled booking in the background, then removes
+// its task. It does nothing if started well before booking opens.
+func RunBooking(s *store.Store, sched scheduler.Scheduler, id string) error {
 	b, err := s.Booking(id)
+	if errors.Is(err, fs.ErrNotExist) {
+		return sched.Remove(id)
+	}
 	if err != nil {
 		return err
 	}
-	if b.State != store.StatePending {
+	if !isActive(settle(b)) {
+		return sched.Remove(id)
+	}
+	const tolerance = time.Minute
+	if time.Until(b.OpensAt) > booking.LeadTime+tolerance {
 		return nil
 	}
 	log := func(message string) {
@@ -491,10 +521,16 @@ func RunBooking(s *store.Store, id string) error {
 		_ = s.SaveBooking(b)
 	}
 	defer awake.Keep()()
+	// The operating system runs one process per task, so a booking which is
+	// already running was interrupted, such as by a restart.
+	started := "Started."
+	if b.State == store.StateRunning {
+		started = "Restarted after an interruption."
+	}
 	b.State = store.StateRunning
-	log("Started.")
+	log(started)
 
-	password, err := keyring.Get(keyringService, passwordKey(b.URL, b.Login))
+	password, err := keyring.Get(keyringService, passwordKey(b.Account))
 	if err != nil {
 		b.State, b.Outcome = store.StateFailed, "Your saved password could not be read. Sign in again."
 	} else {
@@ -511,5 +547,5 @@ func RunBooking(s *store.Store, id string) error {
 		title = "Class not booked"
 	}
 	body := fmt.Sprintf("%s, %s. %s", b.ClassName, b.Start.Local().Format("Mon 2 Jan 15:04"), b.Outcome)
-	return errors.Join(err, notify.Show(title, body))
+	return errors.Join(err, notify.Show(title, body), sched.Remove(id))
 }

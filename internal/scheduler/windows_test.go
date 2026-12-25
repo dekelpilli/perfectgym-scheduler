@@ -9,11 +9,11 @@ import (
 	"unicode/utf16"
 )
 
-func TestDefinition(t *testing.T) {
-	content, err := definition(Task{
+func TestTaskDefinition(t *testing.T) {
+	content, err := taskDefinition(Task{
 		BookingID: "0123456789abcdef",
-		RunAt:     time.Date(2026, 3, 4, 7, 58, 0, 0, time.Local),
-		Expires:   time.Date(2026, 3, 6, 6, 0, 0, 0, time.Local),
+		RunAt:     time.Date(2026, 3, 4, 7, 58, 0, 0, time.FixedZone("", 11*60*60)),
+		Expires:   time.Date(2026, 3, 6, 6, 0, 0, 0, time.FixedZone("", 11*60*60)),
 	}, `PC\Me & Co`, `C:\My Apps\perfectgym-scheduler.exe`)
 	if err != nil {
 		t.Fatal(err)
@@ -27,8 +27,8 @@ func TestDefinition(t *testing.T) {
 	}
 	text := string(utf16.Decode(units))
 	for _, want := range []string{
-		"<StartBoundary>2026-03-04T07:58:00</StartBoundary>",
-		"<EndBoundary>2026-03-06T06:00:00</EndBoundary>",
+		"<StartBoundary>2026-03-03T20:58:00Z</StartBoundary>",
+		"<EndBoundary>2026-03-05T19:00:00Z</EndBoundary>",
 		"<StartWhenAvailable>true</StartWhenAvailable>",
 		"<WakeToRun>true</WakeToRun>",
 		`<UserId>PC\Me &amp; Co</UserId>`,
@@ -42,8 +42,5 @@ func TestDefinition(t *testing.T) {
 	_, body, _ := strings.Cut(text, "?>")
 	if err := xml.Unmarshal([]byte(body), new(struct{})); err != nil {
 		t.Error(err)
-	}
-	if testing.Verbose() {
-		t.Log(text)
 	}
 }

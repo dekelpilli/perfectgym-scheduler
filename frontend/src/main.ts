@@ -1,14 +1,13 @@
 import { Resume, SetWindowHours, SignOut } from "../wailsjs/go/app/App"
 import { app } from "../wailsjs/go/models"
 import { classesView, type View } from "./classes"
-import { busy, confirm, errorText, h, notify } from "./dom"
+import { busy, confirm, errorText, h, notify, openDialog } from "./dom"
 import { scheduledView } from "./scheduled"
 import { signInView } from "./signin"
 import "./style.css"
 
 const root = document.getElementById("app")!
 let current: View | undefined
-let isScheduledTab = false
 
 function showSignIn(session: app.Session) {
   current = undefined
@@ -26,7 +25,6 @@ function showApp(session: app.Session) {
 
   function select(name: keyof typeof views) {
     current = views[name]
-    isScheduledTab = name === "scheduled"
     for (const [key, button] of Object.entries(tabs)) {
       button.setAttribute("aria-pressed", String(key === name))
     }
@@ -44,7 +42,7 @@ function showApp(session: app.Session) {
         {},
         tabs.classes,
         tabs.scheduled,
-        h("button", { className: "tab settings", onclick: () => settings(session, () => current?.refresh()) }, "Settings"),
+        h("button", { className: "tab settings", onclick: () => settings(session) }, "Settings"),
       ),
       pickers,
     ),
@@ -54,14 +52,12 @@ function showApp(session: app.Session) {
   select("classes")
 }
 
-function settings(session: app.Session, onChange: () => void) {
-  const hours = h("input", { type: "number", min: "1", max: "1440", required: true, value: String(session.windowHours) })
+function settings(session: app.Session) {
+  const hours = h("input", { type: "number", min: "1", required: true, value: String(session.windowHours) })
   const save = h("button", { className: "primary", type: "submit" }, "Save")
   const close = h("button", { className: "quiet", type: "button", onclick: () => dialog.close() }, "Close")
   const signOut = h("button", { className: "quiet", type: "button" }, "Sign out")
-  const dialog: HTMLDialogElement = h(
-    "dialog",
-    { onclose: () => dialog.remove() },
+  const dialog: HTMLDialogElement = openDialog(
     h(
       "form",
       {
@@ -72,7 +68,7 @@ function settings(session: app.Session, onChange: () => void) {
             session.windowHours = hours.valueAsNumber
             dialog.close()
             notify("Saved")
-            onChange()
+            void current?.refresh()
           })
         },
       },
@@ -97,13 +93,11 @@ function settings(session: app.Session, onChange: () => void) {
       showSignIn(app.Session.createFrom({ ...session, signedIn: false, login: "", problem: "" }))
     })
   }
-  document.body.append(dialog)
-  dialog.showModal()
 }
 
 window.addEventListener("focus", () => void current?.refresh())
 setInterval(() => {
-  if (isScheduledTab) void current?.refresh()
+  if (current?.live) void current.refresh()
 }, 5000)
 
 root.replaceChildren(h("p", { className: "starting" }, "Signing in…"))

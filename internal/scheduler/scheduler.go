@@ -3,12 +3,17 @@
 package scheduler
 
 import (
-	"bytes"
-	"encoding/binary"
-	"encoding/xml"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
-	"unicode/utf16"
 )
+
+// BookFlag is the command-line flag which runs a booking.
+const BookFlag = "book"
 
 type Task struct {
 	BookingID string
@@ -17,84 +22,51 @@ type Task struct {
 	Expires time.Time
 }
 
+// Scheduler arranges for this executable to be run with "--book <id>". It may
+// also run early, such as when the user signs in, and must then be left alone.
 type Scheduler interface {
-	// Active reports whether tasks will actually run on this system.
-	Active() bool
 	// Schedule creates the booking's task, replacing any existing one.
 	Schedule(Task) error
-	Cancel(bookingID string) error
+	// Remove deletes the booking's task, if it exists. On some systems this
+	// ends the task's process, so a task must remove itself last.
+	Remove(bookingID string) error
+	// Requirement tells the user what a scheduled booking needs to run.
+	Requirement() string
 }
 
-func taskName(bookingID string) string { return "PerfectGym booking " + bookingID }
-
-type taskXML struct {
-	XMLName     xml.Name `xml:"Task"`
-	Version     string   `xml:"version,attr"`
-	Namespace   string   `xml:"xmlns,attr"`
-	Description string   `xml:"RegistrationInfo>Description"`
-	Trigger     struct {
-		StartBoundary string
-		EndBoundary   string
-		Enabled       bool
-	} `xml:"Triggers>TimeTrigger"`
-	Principal struct {
-		ID        string `xml:"id,attr"`
-		UserID    string `xml:"UserId"`
-		LogonType string
-		RunLevel  string
-	} `xml:"Principals>Principal"`
-	Settings struct {
-		MultipleInstancesPolicy    string
-		DisallowStartIfOnBatteries bool
-		StopIfGoingOnBatteries     bool
-		StartWhenAvailable         bool
-		RunOnlyIfNetworkAvailable  bool
-		WakeToRun                  bool
-		ExecutionTimeLimit         string
-		DeleteExpiredTaskAfter     string
-	}
-	Actions struct {
-		Context string `xml:"Context,attr"`
-		Exec    struct {
-			Command   string
-			Arguments string
-		}
-	}
-}
-
-// definition renders a Task Scheduler 1.2 document. Its boundaries have no
-// offset, so Windows reads them as local time.
-func definition(task Task, userID, executable string) ([]byte, error) {
-	const layout = "2006-01-02T15:04:05"
-	var t taskXML
-	t.Version = "1.2"
-	t.Namespace = "http://schemas.microsoft.com/windows/2004/02/mit/task"
-	t.Description = "Books a gym class when booking opens."
-	t.Trigger.StartBoundary = task.RunAt.Local().Format(layout)
-	t.Trigger.EndBoundary = task.Expires.Local().Format(layout)
-	t.Trigger.Enabled = true
-	t.Principal.ID = "Author"
-	t.Principal.UserID = userID
-	t.Principal.LogonType = "InteractiveToken"
-	t.Principal.RunLevel = "LeastPrivilege"
-	t.Settings.MultipleInstancesPolicy = "IgnoreNew"
-	t.Settings.StartWhenAvailable = true
-	t.Settings.WakeToRun = true
-	t.Settings.ExecutionTimeLimit = "PT1H"
-	t.Settings.DeleteExpiredTaskAfter = "PT1H"
-	t.Actions.Context = "Author"
-	t.Actions.Exec.Command = executable
-	t.Actions.Exec.Arguments = "--book " + task.BookingID
-
-	body, err := xml.MarshalIndent(t, "", "  ")
+// New returns the scheduler for the current operating system.
+func New() (Scheduler, error) {
+	executable, err := os.Executable()
 	if err != nil {
 		return nil, err
 	}
-	return utf16WithBOM(`<?xml version="1.0" encoding="UTF-16"?>` + "\n" + string(body)), nil
+	switch runtime.GOOS {
+	case "windows":
+		return windowsScheduler{executable: executable}, nil
+	case "darwin":
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, err
+		}
+		return macScheduler{
+			executable: executable,
+			agentsDir:  filepath.Join(home, "Library", "LaunchAgents"),
+		}, nil
+	case "linux":
+		config, err := os.UserConfigDir()
+		if err != nil {
+			return nil, err
+		}
+		return linuxScheduler{executable: executable, configDir: config}, nil
+	}
+	return nil, errors.New("only Windows, macOS and Linux are supported")
 }
 
-func utf16WithBOM(s string) []byte {
-	var out bytes.Buffer
-	_ = binary.Write(&out, binary.LittleEndian, append([]uint16{0xFEFF}, utf16.Encode([]rune(s))...))
-	return out.Bytes()
+// run executes a scheduling command, including its output in any error.
+func run(name string, args ...string) error {
+	output, err := command(name, args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s failed: %w: %s", filepath.Base(name), err, strings.TrimSpace(string(output)))
+	}
+	return nil
 }

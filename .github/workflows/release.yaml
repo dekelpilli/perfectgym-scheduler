@@ -1,19 +1,34 @@
-name: publish-exe
+name: publish-app
 on:
   push:
     branches:
       - master
+    paths-ignore:
+      - "**.md"
 
 permissions:
   contents: write
 
 concurrency:
-  group: publish-exe
+  group: publish-app
 
 jobs:
-  build-exe:
-    name: build-exe
-    runs-on: windows-latest
+  build-app:
+    name: build-app (${{ matrix.platform }})
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows/amd64
+            file: perfectgym-scheduler.exe
+          - os: macos-latest
+            platform: darwin/universal
+            file: perfectgym-scheduler-macos.zip
+          - os: ubuntu-latest
+            platform: linux/amd64
+            file: perfectgym-scheduler-linux.tar.gz
+            flags: -tags webkit2_41
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
@@ -27,23 +42,42 @@ jobs:
           node-version: 26
           cache: npm
           cache-dependency-path: frontend/package-lock.json
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+          # The scheduler test needs a systemd user session.
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
       - run: go test ./internal/...
-      - run: go run github.com/wailsapp/wails/v2/cmd/wails@v2.17.4 build -platform windows/amd64
+      - run: |
+          wails=github.com/wailsapp/wails/v2
+          version=$(go list -m -f '{{.Version}}' "$wails")
+          go run "$wails/cmd/wails@$version" build -platform ${{ matrix.platform }} ${{ matrix.flags }}
+      - if: runner.os == 'macOS'
+        working-directory: build/bin
+        run: |
+          codesign --force --deep --sign - "PerfectGym Scheduler.app"
+          ditto -c -k --keepParent "PerfectGym Scheduler.app" "${{ matrix.file }}"
+      - if: runner.os == 'Linux'
+        working-directory: build/bin
+        run: tar -czf "${{ matrix.file }}" perfectgym-scheduler
       - uses: actions/upload-artifact@v7
         with:
-          name: perfectgym-scheduler
-          path: build/bin/perfectgym-scheduler.exe
+          name: ${{ matrix.file }}
+          path: build/bin/${{ matrix.file }}
           if-no-files-found: error
 
   publish-release:
     name: publish-release
-    needs: build-exe
+    needs: build-app
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          name: perfectgym-scheduler
+          path: dist
+          merge-multiple: true
       - id: date
         run: echo "date=$(date '+%Y-%m-%dT%H:%M:%S')" >> "$GITHUB_OUTPUT"
         env:
@@ -56,5 +90,5 @@ jobs:
           name: ${{ steps.date.outputs.date }}
           tag_name: latest
           target_commitish: ${{ github.sha }}
-          files: perfectgym-scheduler.exe
+          files: dist/*
           fail_on_unmatched_files: true

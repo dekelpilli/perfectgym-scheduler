@@ -12,27 +12,35 @@ import (
 	"perfectgym-scheduler/internal/store"
 )
 
-// Action is what the user can currently do with a class.
+// Action is what the user can currently do with a class, or why they can't.
 type Action string
 
 const (
 	ActionBook         Action = "book"
 	ActionJoinWaitlist Action = "waitlist"
 	ActionSchedule     Action = "schedule"
+	ActionBooked       Action = "booked"
+	ActionWaitlisted   Action = "waitlisted"
+	ActionStarted      Action = "started"
 	ActionNone         Action = "none"
 )
 
-// Decide returns the available action, with a reason when it isn't obvious.
-func Decide(class perfectgym.Class) (Action, string) {
+// Decide returns the action for a class. ActionNone comes with a reason.
+func Decide(class perfectgym.Class, started bool) (Action, string) {
+	switch class.Status {
+	case perfectgym.StatusBooked:
+		return ActionBooked, ""
+	case perfectgym.StatusAwaiting:
+		return ActionWaitlisted, ""
+	}
+	if started {
+		return ActionStarted, ""
+	}
 	switch class.Status {
 	case perfectgym.StatusBookable:
 		return ActionBook, ""
 	case perfectgym.StatusAwaitable:
 		return ActionJoinWaitlist, ""
-	case perfectgym.StatusBooked:
-		return ActionNone, "Booked"
-	case perfectgym.StatusAwaiting:
-		return ActionNone, "On waitlist"
 	case perfectgym.StatusFullBooked:
 		return ActionNone, "Full"
 	case perfectgym.StatusUnavailable:
@@ -55,8 +63,11 @@ func OpensAt(start time.Time, windowHours int) time.Time {
 const (
 	// LeadTime is how long before opening a scheduled booking starts.
 	LeadTime = 2 * time.Minute
-	// giveUpAfter bounds the attempt, from the later of opening and starting.
+	// giveUpAfter bounds the attempt, from the latest of opening, starting and
+	// waking from sleep.
 	giveUpAfter = 15 * time.Minute
+	// sleptAfter is longer than one check can take while the computer is awake.
+	sleptAfter = 5 * time.Minute
 
 	maxLoginRejections = 3
 	maxBookAttempts    = 10
@@ -80,25 +91,39 @@ func (SystemClock) Sleep(d time.Duration) { time.Sleep(d) }
 // Run waits for the window to open and books the class. It returns the final
 // state and a sentence describing it.
 func Run(ctx context.Context, api API, clock Clock, b store.Booking, log func(string)) (store.State, string) {
-	deadline := clock.Now()
-	if b.OpensAt.After(deadline) {
-		deadline = b.OpensAt
+	// Rounding drops the monotonic reading, which can stop during sleep.
+	now := func() time.Time { return clock.Now().Round(0) }
+	giveUpFrom := func(t time.Time) time.Time {
+		if deadline := t.Add(giveUpAfter); deadline.Before(b.Start) {
+			return deadline
+		}
+		return b.Start
 	}
-	deadline = deadline.Add(giveUpAfter)
-	if b.Start.Before(deadline) {
-		deadline = b.Start
+	lastCheck := now()
+	deadline := giveUpFrom(lastCheck)
+	if b.OpensAt.After(lastCheck) {
+		deadline = giveUpFrom(b.OpensAt)
 	}
 
 	var loginRejections, bookAttempts int
 	lastProblem := "Booking never opened."
-	for clock.Now().Before(deadline) {
+	for {
+		checkedAt := now()
+		if checkedAt.Sub(lastCheck) > sleptAfter && checkedAt.After(b.OpensAt) {
+			log("Carrying on after the computer was asleep.")
+			deadline = giveUpFrom(checkedAt)
+		}
+		if !checkedAt.Before(deadline) {
+			break
+		}
+		lastCheck = checkedAt
 		class, err := api.Class(ctx, b.ClubID, b.Date(), b.ClassID)
 		if err == nil {
-			action, reason := Decide(class)
+			action, reason := Decide(class, false)
 			switch {
-			case class.Status == perfectgym.StatusBooked:
+			case action == ActionBooked:
 				return store.StateBooked, "Booked."
-			case class.Status == perfectgym.StatusAwaiting:
+			case action == ActionWaitlisted:
 				return store.StateWaitlisted, "You're on the waitlist."
 			case action == ActionSchedule:
 				log("Waiting for booking to open.")

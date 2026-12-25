@@ -68,7 +68,7 @@ main { padding: 22px 28px 48px; }
 .over { opacity: 0.6; }
 
 .status { color: var(--muted); }
-.status.mine, .status.booked, .status.waitlisted { color: var(--pool); font-weight: 600; }
+.status.booked, .status.waitlisted { color: var(--pool); font-weight: 600; }
 .status.scheduled, .status.pending, .status.running { color: var(--deep); font-weight: 600; border-bottom: 3px solid var(--rope); }
 .status.failed { color: var(--flag); font-weight: 600; }
 
@@ -88,7 +88,7 @@ details time { display: inline-block; min-width: 130px; }
 form { display: grid; gap: 14px; }
 form p { color: var(--muted); }
 label { display: grid; gap: 4px; }
-.form-problem, form .form-problem { color: var(--flag); }
+.form-problem { color: var(--flag); }
 .form-problem:empty { display: none; }
 .form-actions { display: flex; gap: 12px; }
 

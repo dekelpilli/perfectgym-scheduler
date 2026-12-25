@@ -1,7 +1,7 @@
 import { Bookings, CancelBooking } from "../wailsjs/go/app/App"
 import type { app } from "../wailsjs/go/models"
 import type { View } from "./classes"
-import { shortDay, time } from "./dates"
+import { moment } from "./dates"
 import { busy, errorText, h, notify } from "./dom"
 
 const STATES: Record<string, string> = {
@@ -13,15 +13,13 @@ const STATES: Record<string, string> = {
   cancelled: "Cancelled",
 }
 
-const moment = (iso: string) => `${shortDay(new Date(iso))}, ${time(new Date(iso))}`
-
 export function scheduledView(): View {
   const list = h("div")
   let previous = ""
 
   async function refresh() {
     try {
-      const bookings = (await Bookings()) ?? []
+      const bookings = await Bookings()
       // Redrawing would close any open log.
       const current = JSON.stringify(bookings)
       if (current === previous) return
@@ -84,5 +82,5 @@ export function scheduledView(): View {
     )
   }
 
-  return { header: h("div"), body: h("main", {}, list), refresh }
+  return { header: h("div"), body: h("main", {}, list), refresh, live: true }
 }

@@ -5,8 +5,6 @@ frontend/dist
 frontend/node_modules
 frontend/package.json.md5
 out
-target
-.cpcache
 
 # Captured requests, reports and config containing credentials
 resources/config.json
